@@ -125,13 +125,10 @@ mod native {
 
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError, HWND, LPARAM,
-        NTSTATUS, RECT, SetLastError, WIN32_ERROR, WPARAM,
+        NTSTATUS, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-    };
-    use windows::Win32::Graphics::Gdi::{
-        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
@@ -143,8 +140,8 @@ mod native {
         GetWindowThreadProcessId, InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow,
         IsWindowVisible, PostMessageW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
         SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SetForegroundWindow,
-        ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WindowFromPoint,
     };
     use windows::core::{BOOL, PCWSTR, s, w};
 
@@ -737,73 +734,44 @@ mod native {
         (pid != 0).then_some((pid, hwnd))
     }
 
-    struct PointSearch {
-        x: i32,
-        y: i32,
-        exclude_pid: Option<u32>,
-        found: Option<PickedWindow>,
-    }
-
     /// Finds the front-most visible, non-cloaked, non-click-through window at
     /// screen coordinates `(x, y)` and resolves its owning process instance.
+    ///
+    /// Asks Windows' own hit-testing which window receives the mouse at the
+    /// point, so windows that are transparent to the mouse there are skipped
+    /// whether that comes from the layered window's pixels (a window without
+    /// `WS_EX_TRANSPARENT` painting fully transparent content, as WPF overlays
+    /// do) or from `HTTRANSPARENT`.
     ///
     /// If the front-most solid window at `(x, y)` belongs to `exclude_pid`, returns
     /// `None` rather than piercing through it to windows behind it (matching System
     /// Informer's window targeting).
     pub fn pick_at(x: i32, y: i32, exclude_pid: Option<u32>) -> Option<PickedWindow> {
-        let mut search = PointSearch {
-            x,
-            y,
-            exclude_pid,
-            found: None,
-        };
-        unsafe {
-            let _ = EnumWindows(Some(visit_point), LPARAM(&raw mut search as isize));
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hit.0.is_null() {
+            return None;
         }
-        search.found
-    }
-
-    unsafe extern "system" fn visit_point(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `pick_at` passes `search` on the stack and outlives the enumeration.
-        let search = unsafe { &mut *(lparam.0 as *mut PointSearch) };
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                return true.into();
-            }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
-                == (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
-            {
-                return true.into();
-            }
-        }
-        if cloaked(hwnd) != 0 {
-            return true.into();
-        }
-        let Some(rect) = visible_bounds(hwnd) else {
-            return true.into();
-        };
-        if search.x < rect.left
-            || search.x >= rect.right
-            || search.y < rect.top
-            || search.y >= rect.bottom
-            || !point_in_window_region(hwnd, search.x, search.y)
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let hwnd = if root.0.is_null() { hit } else { root };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { IsIconic(hwnd) }.as_bool()
+            || cloaked(hwnd) != 0
         {
-            return true.into();
+            return None;
         }
-        if search.exclude_pid == Some(process_id(hwnd)) {
-            return false.into();
+        if exclude_pid == Some(process_id(hwnd)) {
+            return None;
         }
-        if let Some(pid) = resolve_picked_owner(hwnd)
-            && search.exclude_pid != Some(pid)
-        {
-            search.found = Some(PickedWindow {
-                pid,
-                create_time: process_create_time(pid),
-                bounds: [rect.left, rect.top, rect.right, rect.bottom],
-            });
+        let rect = visible_bounds(hwnd)?;
+        let pid = resolve_picked_owner(hwnd)?;
+        if exclude_pid == Some(pid) {
+            return None;
         }
-        false.into()
+        Some(PickedWindow {
+            pid,
+            create_time: process_create_time(pid),
+            bounds: [rect.left, rect.top, rect.right, rect.bottom],
+        })
     }
 
     fn visible_bounds(hwnd: HWND) -> Option<RECT> {
@@ -825,23 +793,6 @@ mod native {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
         (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
-    }
-
-    fn point_in_window_region(hwnd: HWND, x: i32, y: i32) -> bool {
-        let rgn = unsafe { CreateRectRgn(0, 0, 0, 0) };
-        if rgn.is_invalid() {
-            return true;
-        }
-        let kind = unsafe { GetWindowRgn(hwnd, rgn) };
-        let inside = if kind == RGN_ERROR {
-            true
-        } else {
-            let mut win_rect = RECT::default();
-            unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err()
-                || unsafe { PtInRegion(rgn, x - win_rect.left, y - win_rect.top) }.as_bool()
-        };
-        let _ = unsafe { DeleteObject(rgn.into()) };
-        inside
     }
 
     fn hung_window_from_ghost(hwnd: HWND) -> Option<HWND> {
@@ -967,8 +918,14 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+    use windows::Win32::Foundation::{
+        COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDC, ReleaseDC, SelectObject, SetWindowRgn,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
@@ -982,11 +939,12 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-        GetMessageW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST, IsWindow, MSG, PM_REMOVE,
-        PeekMessageW, PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        GetMessageW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOPMOST, IsWindow, LWA_ALPHA, MSG,
+        PM_REMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, TranslateMessage, ULW_ALPHA,
+        UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -1640,6 +1598,69 @@ mod tests {
         (hwnd, tid, handle)
     }
 
+    /// Paints `hwnd` with a fully transparent layered surface using
+    /// `UpdateLayeredWindow`, the way WPF's `AllowsTransparency` windows do.
+    fn paint_transparent_surface(hwnd: HWND, bounds: [i32; 4]) {
+        let width = (bounds[2] - bounds[0]) as usize;
+        let height = (bounds[3] - bounds[1]) as usize;
+        let screen_dc = unsafe { GetDC(None) };
+        let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib =
+            unsafe { CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .expect("create layered bitmap");
+        let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), width * height) };
+        pixels.fill(0);
+        let old = unsafe { SelectObject(mem_dc, dib.into()) };
+        let pos = POINT {
+            x: bounds[0],
+            y: bounds[1],
+        };
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let painted = unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                Some(screen_dc),
+                Some(&pos),
+                Some(&size),
+                Some(mem_dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        };
+        unsafe {
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        painted.expect("paint transparent layered window");
+    }
+
     #[test]
     fn pick_at_follows_z_order_regions_and_skips_click_through_overlays() {
         on_isolated_desktop(|desktop| {
@@ -1734,6 +1755,41 @@ mod tests {
                 Some([150, 150, 350, 300])
             );
             stop_window_thread(overlay_tid, overlay_join);
+
+            // A layered window with fully transparent pixels is click-through even without
+            // WS_EX_TRANSPARENT (WPF's transparent windows, such as Dell Display and Peripheral
+            // Manager's EAWorkWindow, are styled this way); Windows' hit-testing skips it.
+            let (transparent_raw, transparent_tid, transparent_join) = spawn_positioned_window(
+                desktop,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_POPUP | WS_VISIBLE,
+                [140, 140, 360, 310],
+            );
+            unsafe {
+                SetLayeredWindowAttributes(HWND(transparent_raw as _), COLORREF(0), 0, LWA_ALPHA)
+                    .expect("make layered window fully transparent");
+            }
+            assert_eq!(
+                pick_at(200, 200, None).map(|w| w.bounds),
+                Some([150, 150, 350, 300])
+            );
+            stop_window_thread(transparent_tid, transparent_join);
+
+            // Windows that paint an all-transparent layered surface with UpdateLayeredWindow
+            // (as WPF's AllowsTransparency windows do) are click-through by their pixels, even
+            // with no WS_EX_TRANSPARENT style.
+            let (wpf_raw, wpf_tid, wpf_join) = spawn_positioned_window(
+                desktop,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_POPUP | WS_VISIBLE,
+                [140, 140, 360, 310],
+            );
+            paint_transparent_surface(HWND(wpf_raw as _), [140, 140, 360, 310]);
+            assert_eq!(
+                pick_at(200, 200, None).map(|w| w.bounds),
+                Some([150, 150, 350, 300])
+            );
+            stop_window_thread(wpf_tid, wpf_join);
 
             // A shaped window with a region cutout lets points outside its region hit the window behind.
             unsafe {

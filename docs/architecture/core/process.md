@@ -236,7 +236,7 @@
 
 校验时打开的进程句柄保持到定位窗口之后，期间 PID 不会被复用。当前账户无法打开的进程（其他账户或受保护的进程）改为在定位窗口之后读取进程快照，仍列出同一实例时才执行；读取失败时返回 `AccessDenied`，不向窗口发送任何操作。
 
-准星拾取使用的 `app_windows::pick_at` 同样按 Z 序枚举顶层窗口，跳过不可见、最小化、被 DWM 隐藏以及鼠标穿透的分层叠层窗口。命中范围优先取 `DWMWA_EXTENDED_FRAME_BOUNDS` 与窗口自定义裁剪区，并将停止响应的替代窗口（`HungWindowFromGhostWindow`）及 `ApplicationFrameWindow` 解析到实际所属进程实例。
+准星拾取使用的 `app_windows::pick_at` 用 `WindowFromPoint` 查询指针下的窗口，让 Windows 按实际鼠标命中测试跳过该处对鼠标透明的窗口：既包括带 `WS_EX_TRANSPARENT` 的叠层窗口，也包括未设置该扩展样式、但分层像素全透明或被色键抠除的窗口（如 WPF 透明窗口），以及 `WM_NCHITTEST` 返回 `HTTRANSPARENT` 的窗口；窗口自定义裁剪区也由这一命中测试一并处理。随后取顶层根窗口，确认其可见、未最小化且未被 DWM 隐藏。命中范围优先取 `DWMWA_EXTENDED_FRAME_BOUNDS`（失败时退回 `GetWindowRect`），并将停止响应的替代窗口（`HungWindowFromGhostWindow`）及 `ApplicationFrameWindow` 解析到实际所属进程实例。
 
 ### 停止响应的窗口
 
